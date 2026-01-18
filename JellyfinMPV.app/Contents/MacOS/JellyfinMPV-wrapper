@@ -1,0 +1,11 @@
+#!/bin/bash
+# Wrapper that receives URL from AppleScript and passes to Python handler
+
+SCRIPT_DIR="$(dirname "$0")"
+URL="$1"
+
+if [[ -n "$URL" ]]; then
+    exec "$SCRIPT_DIR/JellyfinMPV-handler" "$URL"
+else
+    exec "$SCRIPT_DIR/JellyfinMPV-handler"
+fi

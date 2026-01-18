@@ -1,0 +1,205 @@
+#!/usr/bin/env python3
+"""
+JellyfinMPV URL Handler
+Handles jellyfin:// URLs and launches mpv with the appropriate video
+"""
+
+import os
+import sys
+import re
+import json
+import subprocess
+import urllib.request
+from pathlib import Path
+
+def log(msg):
+    config_dir = Path(os.environ.get('XDG_CONFIG_HOME', Path.home() / '.config')) / 'jellyfin-mpv'
+    config_dir.mkdir(parents=True, exist_ok=True)
+    with open(config_dir / 'handler.log', 'a') as f:
+        from datetime import datetime
+        f.write(f"{datetime.now():%Y-%m-%d %H:%M:%S} {msg}\n")
+
+def notify(msg, title="JellyfinMPV"):
+    subprocess.run(['osascript', '-e', f'display notification "{msg}" with title "{title}"'],
+                   capture_output=True)
+
+def main():
+    log(f"Handler invoked with args: {sys.argv}")
+
+    # Find the URL in arguments
+    url = None
+    for arg in sys.argv[1:]:
+        if arg.startswith('jellyfin://'):
+            url = arg
+            break
+
+    if not url:
+        log("No jellyfin:// URL found, opening browser mode")
+        # Just launch mpv with the jellyfin browser
+        app_dir = Path(__file__).parent.parent  # Contents/
+        script_path = app_dir / 'Resources' / 'jellyfin.lua'
+        flake_dir = Path('/Users/novalinium/Documents/mpvjellyfin')  # For nix develop
+        mpv = find_mpv()
+        mpv_args = ['--idle=yes', '--force-window=yes', f'--script={script_path}']
+        if mpv:
+            os.execvp(mpv, [mpv] + mpv_args)
+        else:
+            run_with_nix(flake_dir, mpv_args, os.environ.copy())
+        return
+
+    log(f"URL: {url}")
+
+    # Parse item ID from URL
+    url_path = url.replace('jellyfin://', '')
+    item_id = None
+
+    # Direct 32-char hex ID
+    if re.match(r'^[a-f0-9]{32}$', url_path):
+        item_id = url_path
+    else:
+        # Find 32-char hex in path
+        match = re.search(r'([a-f0-9]{32})', url_path)
+        if match:
+            item_id = match.group(1)
+
+    if not item_id:
+        log(f"Could not parse item ID from: {url_path}")
+        notify("Could not parse item ID from URL")
+        return
+
+    log(f"Item ID: {item_id}")
+
+    # Load config
+    config_dir = Path(os.environ.get('XDG_CONFIG_HOME', Path.home() / '.config')) / 'jellyfin-mpv'
+
+    try:
+        token = (config_dir / 'token').read_text().strip()
+        user_id = (config_dir / 'user_id').read_text().strip()
+    except FileNotFoundError:
+        log("Not authenticated")
+        notify("Not authenticated. Run jellyfin-mpv.sh login first.")
+        return
+
+    server_file = config_dir / 'server'
+    server = server_file.read_text().strip() if server_file.exists() else 'https://jellyfin.eiko.blue'
+
+    # Get item info
+    auth_header = f'MediaBrowser Client="JellyfinMPV", Device="macOS", DeviceId="mpv-handler", Version="1.0", Token="{token}"'
+
+    req = urllib.request.Request(
+        f"{server}/Users/{user_id}/Items/{item_id}",
+        headers={"X-Emby-Authorization": auth_header}
+    )
+
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            item = json.loads(resp.read())
+    except Exception as e:
+        log(f"Failed to get item info: {e}")
+        notify(f"Failed to get item info: {e}")
+        return
+
+    item_name = item.get('Name', 'Unknown')
+    user_data = item.get('UserData', {})
+    resume_ticks = user_data.get('PlaybackPositionTicks', 0)
+
+    log(f"Playing: {item_name}, resume at {resume_ticks} ticks")
+
+    # Build playback URL
+    playback_url = f"{server}/Videos/{item_id}/stream?mediaSourceId={item_id}&api_key={token}&static=true"
+
+    # Build mpv command
+    app_dir = Path(__file__).parent.parent  # Contents/
+    script_path = app_dir / 'Resources' / 'jellyfin.lua'
+    flake_dir = Path('/Users/novalinium/Documents/mpvjellyfin')  # For nix develop
+    mpv = find_mpv()
+
+    mpv_args = [
+        '--force-window=yes',
+        f'--script={script_path}',
+        playback_url,
+        f'--force-media-title={item_name}',
+    ]
+
+    if resume_ticks > 0:
+        start_sec = int(resume_ticks / 10000000)
+        mpv_args.append(f'--start={start_sec}')
+
+    # Set environment for the lua script
+    env = os.environ.copy()
+    env['JELLYFIN_URL'] = server
+    env['JELLYFIN_ITEM_ID'] = item_id
+
+    if mpv:
+        cmd = [mpv] + mpv_args
+        log(f"Launching: {' '.join(cmd)}")
+        os.execvpe(mpv, cmd, env)
+    else:
+        # Use nix develop to get mpv
+        log("mpv not found in PATH, using nix develop")
+        run_with_nix(flake_dir, mpv_args, env)
+
+def find_mpv():
+    """Find mpv executable, returns None if not found"""
+    # Check common locations
+    locations = [
+        '/opt/homebrew/bin/mpv',
+        '/usr/local/bin/mpv',
+        '/nix/var/nix/profiles/default/bin/mpv',
+        os.path.expanduser('~/.nix-profile/bin/mpv'),
+    ]
+
+    # Also check PATH
+    try:
+        result = subprocess.run(['which', 'mpv'], capture_output=True, text=True)
+        if result.returncode == 0 and result.stdout.strip():
+            return result.stdout.strip()
+    except:
+        pass
+
+    for loc in locations:
+        if os.path.exists(loc):
+            return loc
+
+    return None
+
+def find_nix():
+    """Find nix executable"""
+    locations = [
+        '/run/current-system/sw/bin/nix',
+        '/nix/var/nix/profiles/default/bin/nix',
+        os.path.expanduser('~/.nix-profile/bin/nix'),
+        '/usr/local/bin/nix',
+    ]
+    for loc in locations:
+        if os.path.exists(loc):
+            return loc
+    return 'nix'
+
+def run_with_nix(script_dir, cmd_args, env):
+    """Run mpv via nix develop"""
+    import shlex
+    flake_dir = script_dir
+    nix = find_nix()
+
+    # Build the mpv command - properly quote all arguments for shell
+    quoted_args = [shlex.quote(arg) for arg in cmd_args]
+    mpv_cmd = 'mpv ' + ' '.join(quoted_args)
+
+    # Export relevant env vars in the bash command so they're available to mpv
+    env_exports = ''
+    for key in ['JELLYFIN_URL', 'JELLYFIN_ITEM_ID']:
+        if key in env:
+            env_exports += f'export {key}={shlex.quote(env[key])}; '
+
+    full_bash_cmd = env_exports + mpv_cmd
+
+    log(f"Using nix ({nix}) develop to run: {full_bash_cmd}")
+
+    # Use nix develop to run mpv
+    full_cmd = [nix, 'develop', str(flake_dir), '--command', 'bash', '-c', full_bash_cmd]
+
+    os.execvpe(nix, full_cmd, env)
+
+if __name__ == '__main__':
+    main()
